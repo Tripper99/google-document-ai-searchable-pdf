@@ -1,0 +1,270 @@
+import argparse
+import json
+from pathlib import Path
+from pdf2image import convert_from_path
+from google.cloud.documentai_toolbox.wrappers.document import Document
+from ocrmypdf.hocrtransform import HocrTransform
+import tempfile
+import os
+import re
+from lxml import etree, html
+from PyPDF2 import PdfMerger
+
+import argparse
+import base64
+import glob
+import io
+import os.path
+import sys
+import zlib
+
+from bidi.algorithm import get_display
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen.canvas import Canvas
+
+from PIL import Image
+
+
+from lxml import etree, html
+import re
+from pathlib import Path
+
+def split_hocr_file(hocr_string: str, output_dir: Path) -> list[Path]:
+    """
+    Splits a multi-page hOCR string into individual hOCR files,
+    including page dimensions, and saves them to the specified directory.
+
+    Args:
+        hocr_string (str): The content of the hOCR file as a string.
+        output_dir (Path): The directory where the split hOCR files will be saved.
+
+    Returns:
+        list[Path]: A list of paths to the newly created single-page hOCR files.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    created_files = []
+
+    try:
+        # Parse the hOCR string
+        parser = html.XHTMLParser()
+        doc = etree.fromstring(hocr_string.encode('utf-8'), parser)
+        
+        # Find all page elements
+        pages = doc.xpath("//*[@class='ocr_page']")
+
+        if not pages:
+            print("No 'ocr_page' elements found in the hOCR string. No files will be split.")
+            return []
+
+        print(f"Found {len(pages)} pages in the hOCR string.")
+
+        # Get the original head content to include in each split file
+        original_head = doc.xpath("/html/head")
+        head_content = original_head[0] if original_head else None
+
+        for i, page in enumerate(pages):
+            page_number = i + 1
+            output_file_name = f"page0001-{page_number:03d}.hocr"
+            output_file_path = output_dir / output_file_name
+            
+            # Create a new HTML document for the single page
+            new_doc = etree.Element("html")
+            head = etree.SubElement(new_doc, "head")
+            body = etree.SubElement(new_doc, "body")
+            
+            # Copy original head content to the new document
+            if head_content is not None:
+                for child in head_content:
+                    head.append(child)
+
+            # Extract page dimensions
+            bbox_title = page.get("title")
+            if not bbox_title:
+                print(f"Warning: Page {page_number} is missing title attribute")
+                continue
+
+            match = re.search(r'bbox\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)', bbox_title)
+            if not match:
+                print(f"Warning: Page {page_number} has invalid bbox format in title: {bbox_title}")
+                continue
+
+            x0, y0, x1, y1 = map(int, match.groups())
+            width = x1 - x0
+            height = y1 - y0
+
+            if width <= 0 or height <= 0:
+                print(f"Warning: Page {page_number} has invalid dimensions: width={width}, height={height}")
+                continue
+
+            print(f"Page {page_number} dimensions: width={width}, height={height}")
+            
+            # Create a new ocr_page div with the correct title attribute
+            new_page = etree.Element("div", {
+                "class": "ocr_page",
+                "id": f"page_{page_number}",
+                "title": f"bbox 0 0 {width} {height}; image 'page_{page_number:04d}.jpg'"
+            })
+            
+            # Copy all children from the original page to the new page
+            for child in page:
+                new_page.append(child)
+            
+            # Append the new page to the body
+            body.append(new_page)
+
+            # Write the new single-page hOCR file
+            hocr_content = etree.tostring(new_doc, pretty_print=True, encoding='utf-8', doctype='<!DOCTYPE html>')
+            with open(output_file_path, "wb") as f:
+                f.write(hocr_content)
+            
+            # Debug: Print the first hOCR file content
+            if i == 0:
+                print("\nFirst hOCR file content:")
+                print(hocr_content.decode('utf-8'))
+            
+            print(f"Saved {output_file_path} with dimensions: width={width}, height={height}")
+            created_files.append(output_file_path)
+
+    except etree.XMLSyntaxError as e:
+        print(f"Error parsing HOCR string: {e}")
+    except Exception as e:
+        print(f"An unexpected error occurred: {e}")
+        
+    return created_files
+
+def create_searchable_pdf_from_shards(
+    pdf_path: Path,
+    docai_gcs_uri: str,
+    output_pdf_path: Path,
+    dpi: int = 300
+):
+    """
+    Creates a searchable PDF from a PDF and its corresponding sharded
+    Google Document AI JSON output from Google Cloud Storage.
+
+    Args:
+        pdf_path (Path): The path to the input PDF file.
+        docai_gcs_uri (str): The GCS URI (e.g., 'gs://bucket/path/to/shards/') to the sharded Document AI JSON output.
+        output_pdf_path (Path): The path to save the generated searchable PDF.
+        dpi (int, optional): The resolution to use for rendering the PDF pages. Defaults to 300.
+    """
+    # Generate hOCR filename based on input PDF name
+    hocr_filename = f"{pdf_path.stem}.hocr"
+    hocr_path = Path.cwd() / hocr_filename
+
+    # Create images directory based on PDF name
+    images_dir = Path.cwd() / f"{pdf_path.stem}_images"
+    images_dir.mkdir(exist_ok=True)
+
+    # Create hOCR directory for split files
+    hocr_dir = Path.cwd() / f"{pdf_path.stem}_hocr"
+    hocr_dir.mkdir(exist_ok=True)
+
+    # Create temporary directory for individual PDFs
+    temp_pdf_dir = Path.cwd() / f"{pdf_path.stem}_temp_pdfs"
+    temp_pdf_dir.mkdir(exist_ok=True)
+
+    # Check if hOCR files already exist
+    existing_hocr_files = sorted(hocr_dir.glob("page_*.hocr"))
+    if existing_hocr_files:
+        print(f"Found existing hOCR files in {hocr_dir}")
+        hocr_files = existing_hocr_files
+    else:
+        # Check if main hOCR file exists
+        if hocr_path.exists():
+            print(f"hOCR file already exists at: {hocr_path}")
+            hocr_string = hocr_path.read_text(encoding="utf-8")
+        else:
+            print(f"Loading and merging sharded Document AI JSON from: {docai_gcs_uri}")
+            
+            # The from_gcs method automatically handles merging sharded JSON files.
+            input_bucket_name = docai_gcs_uri.split("gs://")[1].split("/")[0]
+            input_blob_prefix = "/".join(docai_gcs_uri.split("gs://")[1].split("/")[1:])
+            
+            wrapped_document = Document.from_gcs(gcs_bucket_name=input_bucket_name, gcs_prefix=input_blob_prefix)
+
+            print("Converting Document AI output to hOCR format...")
+            hocr_string = wrapped_document.export_hocr_str(title=hocr_filename)
+            
+            # Save main hOCR to local file
+            print(f"Saving hOCR to: {hocr_path}")
+            with open(hocr_path, "w", encoding="utf-8") as f:
+                f.write(hocr_string)
+        
+        # Split the hOCR file into individual pages
+        print("Splitting hOCR file into individual pages...")
+        hocr_files = split_hocr_file(hocr_string, hocr_dir)
+
+    # Check if images already exist
+    existing_images = sorted(images_dir.glob("page*.jpg"))
+    if not existing_images:
+        print(f"Converting PDF pages to images with DPI={dpi}...")
+        print(f"PDF path: {pdf_path}")
+        # Convert PDF to a list of images and save them in the images directory
+        convert_from_path(pdf_path, dpi=dpi, output_folder=images_dir, fmt='jpg', output_file="page")
+    else:
+        print(f"Found existing images in {images_dir}")
+    
+    # Process all pages using HocrTransform
+    print("Processing hOCR with HocrTransform for all pages...")
+    temp_pdf_files = []
+    
+    for i, (hocr_file, image_file) in enumerate(zip(hocr_files, existing_images)):
+        print(f"Processing page {i+1}/{len(hocr_files)}")
+        temp_pdf_path = temp_pdf_dir / f"page_{i+1:04d}.pdf"
+        
+        # Create HocrTransform instance
+        print(f"Hocr file: {hocr_file}")
+        print(f"Image file: {image_file}")
+        hocr_transform = HocrTransform(hocr_filename=hocr_file, dpi=dpi)
+        
+        # Create the searchable PDF for this page
+        print(f"Creating searchable PDF for page {i+1}...")
+        hocr_transform.to_pdf(out_filename=temp_pdf_path, image_filename=image_file)
+        temp_pdf_files.append(temp_pdf_path)
+    
+    # Merge all PDFs
+    print("Merging all PDF pages...")
+    merger = PdfMerger()
+    for pdf_file in temp_pdf_files:
+        merger.append(str(pdf_file))
+    
+    # Write the merged PDF
+    merger.write(str(output_pdf_path))
+    merger.close()
+    
+    # Clean up temporary files
+    print("Cleaning up temporary files...")
+    for pdf_file in temp_pdf_files:
+        pdf_file.unlink()
+    temp_pdf_dir.rmdir()
+    
+    print(f"Successfully created searchable PDF: {output_pdf_path}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Create a searchable PDF from a PDF and sharded Google Document AI JSON output."
+    )
+    parser.add_argument("pdf_path", type=Path, help="Path to the input PDF file.")
+    parser.add_argument(
+        "docai_gcs_uri",
+        type=str,
+        help="GCS URI (e.g., 'gs://bucket/path/to/shards/') to the sharded Document AI JSON output.",
+    )
+    parser.add_argument(
+        "output_pdf_path", type=Path, help="Path to save the output searchable PDF file."
+    )
+    parser.add_argument(
+        "--dpi",
+        type=int,
+        default=300,
+        help="Resolution for rendering PDF pages to images.",
+    )
+
+    args = parser.parse_args()
+
+    create_searchable_pdf_from_shards(
+        args.pdf_path, args.docai_gcs_uri, args.output_pdf_path, args.dpi
+    )
