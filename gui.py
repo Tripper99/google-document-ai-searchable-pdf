@@ -256,33 +256,13 @@ class App:
 
     # ── Progress callback (called from worker thread) ──────────────────────
 
-    def _status_prefix(self):
-        parts = []
-        if self._file_ctx:
-            n, total, _ = self._file_ctx
-            parts.append(f"File {n}/{total}")
-        if self._chunk_ctx:
-            n, total = self._chunk_ctx
-            parts.append(f"Chunk {n}/{total}")
-        return (" — ".join(parts) + " — ") if parts else ""
-
     def _bold_label(self):
-        """Compose the bold progress label from current file + chunk context."""
         if self._file_ctx:
             n, total, name = self._file_ctx
-            text = f"File {n}/{total}: {name}"
-            if self._chunk_ctx:
-                cn, ct = self._chunk_ctx
-                text += f"  •  Chunk {cn}/{ct}"
-            return text
-        if self._chunk_ctx:
-            n, total = self._chunk_ctx
-            return f"Chunk {n}/{total}"
+            return f"File {n}/{total}: {name}"
         return ""
 
     def _progress_callback(self, event, *args):
-        pfx = self._status_prefix()
-
         # ── Folder-level events ───────────────────────────────────────────
         if event == 'folder_start':
             total = args[0]
@@ -291,7 +271,6 @@ class App:
         elif event == 'file_start':
             file_num, total, filename = args
             self._file_ctx = (file_num, total, filename)
-            self._chunk_ctx = None
             pct = (file_num - 1) / total * 100
             self._queue.put(('primary_bar', pct, self._bold_label()))
             self._queue.put(('status', f"File {file_num}/{total}: {filename}"))
@@ -309,20 +288,20 @@ class App:
 
         # ── Phase events (upload / OCR / overlay) ─────────────────────────
         elif event == 'upload_start':
-            self._queue.put(('status', f"{pfx}Uploading to GCS…"))
+            self._queue.put(('status', "Uploading to GCS…"))
         elif event == 'ocr_start':
-            self._queue.put(('status', f"{pfx}OCR: WAITING…"))
+            self._queue.put(('status', "OCR: WAITING…"))
         elif event == 'ocr_state':
             state, elapsed = args
             mins, secs = divmod(elapsed, 60)
-            self._queue.put(('status', f"{pfx}OCR: {state}  {mins:02d}:{secs:02d}"))
+            self._queue.put(('status', f"OCR: {state}  {mins:02d}:{secs:02d}"))
         elif event == 'overlay_start':
-            self._queue.put(('status', f"{pfx}Building PDF (0/{args[0]} pages)"))
+            self._queue.put(('status', f"Building PDF (0/{args[0]} pages)"))
         elif event == 'page':
             current, total = args
-            self._queue.put(('status', f"{pfx}Building PDF: page {current}/{total}"))
+            self._queue.put(('status', f"Building PDF: page {current}/{total}"))
         elif event == 'merge':
-            self._queue.put(('status', f"{pfx}Merging pages…"))
+            self._queue.put(('status', "Merging pages…"))
 
     # ── Queue consumer (main thread, called via root.after) ───────────────
 
