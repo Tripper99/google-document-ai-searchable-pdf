@@ -1,3 +1,4 @@
+import subprocess
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext
 import threading
@@ -8,6 +9,18 @@ from pathlib import Path
 
 from cli import process_pdf_to_searchable, process_folder
 from overlay import create_searchable_pdf_from_shards
+
+
+def _get_version() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "describe", "--always", "--dirty"],
+            cwd=Path(__file__).parent,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "unknown"
 
 
 class _QueueWriter:
@@ -118,11 +131,12 @@ class App:
         self._log = scrolledtext.ScrolledText(log_frame, height=12, wrap="word", state="normal")
         self._log.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
 
-        # Run button
+        # Run button + version label (lower-right)
         btn_row = ttk.Frame(self.root)
         btn_row.grid(row=5, column=0, sticky="e", padx=10, pady=(4, 10))
+        ttk.Label(btn_row, text=_get_version(), foreground="gray", font=("", 9)).pack(side="left", padx=(0, 10))
         self._run_btn = ttk.Button(btn_row, text="Run", command=self._run, width=12)
-        self._run_btn.pack()
+        self._run_btn.pack(side="left")
 
     # ── Mode switching ─────────────────────────────────────────────────────
 
