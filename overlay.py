@@ -1,34 +1,126 @@
 import argparse
-import json
 from pathlib import Path
 from pdf2image import convert_from_path
 from google.cloud.documentai_toolbox.wrappers.document import Document
-from ocrmypdf.hocrtransform import HocrTransform
-import tempfile
-import os
 import re
 from lxml import etree, html
 from PyPDF2 import PdfMerger
-
-import argparse
-import base64
-import glob
-import io
-import os.path
-import sys
-import zlib
-
-from bidi.algorithm import get_display
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.pdfgen.canvas import Canvas
-
-from PIL import Image
+from reportlab.pdfgen import canvas as rl_canvas
+from PIL import Image as PILImage
 
 
-from lxml import etree, html
-import re
-from pathlib import Path
+
+
+
+
+def _page_to_searchable_pdf(hocr_file: Path, image_file: Path, output_pdf: Path, dpi: int) -> None:
+    """Render one searchable PDF page: background image + invisible text from hOCR."""
+    img = PILImage.open(image_file)
+    img_w, img_h = img.size
+    pdf_w = img_w * 72.0 / dpi
+    pdf_h = img_h * 72.0 / dpi
+
+    c = rl_canvas.Canvas(str(output_pdf), pagesize=(pdf_w, pdf_h))
+    c.drawImage(str(image_file), 0, 0, width=pdf_w, height=pdf_h)
+
+    with open(hocr_file, 'rb') as f:
+        doc = etree.parse(f, html.XHTMLParser())
+
+    # Read the hOCR page coordinate space so we can scale correctly regardless
+    # of what internal resolution Document AI used.
+    page_els = doc.xpath("//*[contains(@class,'ocr_page')]")
+    if not page_els:
+        c.save()
+        return
+    pm = re.search(r'bbox\s+\d+\s+\d+\s+(\d+)\s+(\d+)', page_els[0].get('title', ''))
+    if not pm:
+        c.save()
+        return
+    hocr_w, hocr_h = int(pm.group(1)), int(pm.group(2))
+    if hocr_w <= 0 or hocr_h <= 0:
+        c.save()
+        return
+
+    # Scale factors: hOCR pixel → PDF point
+    sx = pdf_w / hocr_w
+    sy = pdf_h / hocr_h
+
+    def _bbox(el):
+        m = re.search(r'bbox\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)', el.get('title', ''))
+        return tuple(map(int, m.groups())) if m else None
+
+    # Sort ocr_line elements by y0, then group those whose y-ranges overlap into
+    # "visual rows". Document AI sometimes splits one printed line into multiple
+    # blocks with slightly different y0 values. Grouping by y-overlap merges them,
+    # then we sort left-to-right (x0) within each row.
+    sorted_lines = sorted(
+        doc.xpath("//*[contains(@class,'ocr_line')]"),
+        key=lambda ln: (_bbox(ln) or (0, 0, 0, 0))[1]
+    )
+    rows, current_row, row_y1 = [], [], -1
+    for line in sorted_lines:
+        b = _bbox(line) or (0, 0, 0, 0)
+        y0, y1 = b[1], b[3]
+        if not current_row or y0 < row_y1:   # overlaps current row → same visual row
+            current_row.append(line)
+            row_y1 = max(row_y1, y1)
+        else:
+            rows.append(current_row)
+            current_row, row_y1 = [line], y1
+    if current_row:
+        rows.append(current_row)
+
+    # One BT...ET block per visual row, words connected by relative Td moves
+    # (moveCursor). PDFKit follows Td deltas to detect that consecutive words share
+    # a baseline; without them it cannot group words into lines and falls back to
+    # content-stream order — which breaks copy-paste. Horizontal scaling uses the
+    # Tz operator (setHorizScale) rather than the Tm matrix a-component so that
+    # PDFKit reads the word-start position directly from the Td/Tm translation.
+    # This mirrors the fix in ocrmypdf v5.7 that resolved macOS Preview ordering.
+    for row in rows:
+        row_words = []
+        for line in sorted(row, key=lambda ln: (_bbox(ln) or (0, 0, 0, 0))[0]):
+            for word in line.xpath(".//*[contains(@class,'ocrx_word')]"):
+                text = ''.join(word.itertext()).strip()
+                if not text:
+                    continue
+                bbox = _bbox(word)
+                if not bbox:
+                    continue
+                x0, y0, x1, y1 = bbox
+                row_words.append((x0, y0, x1, y1, text))
+        row_words.sort(key=lambda w: w[0])
+        if not row_words:
+            continue
+
+        t = c.beginText()
+        t.setTextRenderMode(3)
+        prev_x = prev_y = None
+
+        for x0, y0, x1, y1, text in row_words:
+            box_w = (x1 - x0) * sx
+            box_h = (y1 - y0) * sy
+            if box_w <= 0 or box_h <= 0:
+                continue
+            font_size = max(box_h * 0.75, 1.0)
+            pdf_x = x0 * sx
+            pdf_y = pdf_h - y1 * sy  # flip y-axis (hOCR top-down, PDF bottom-up)
+            text_width = c.stringWidth(text, "Helvetica", font_size)
+            if text_width <= 0:
+                continue
+            t.setFont("Helvetica", font_size)
+            t.setHorizScale((box_w / text_width) * 100)
+            if prev_x is None:
+                t.setTextOrigin(pdf_x, pdf_y)
+            else:
+                t.moveCursor(pdf_x - prev_x, pdf_y - prev_y)
+            t.textOut(text)
+            prev_x = pdf_x
+            prev_y = pdf_y
+        c.drawText(t)
+
+    c.save()
+
 
 def split_hocr_file(hocr_string: str, output_dir: Path) -> list[Path]:
     """
@@ -137,7 +229,9 @@ def create_searchable_pdf_from_shards(
     pdf_path: Path,
     docai_gcs_uri: str,
     output_pdf_path: Path,
-    dpi: int = 300
+    dpi: int = 300,
+    progress_callback=None,
+    work_dir: Path = None,
 ):
     """
     Creates a searchable PDF from a PDF and its corresponding sharded
@@ -148,21 +242,26 @@ def create_searchable_pdf_from_shards(
         docai_gcs_uri (str): The GCS URI (e.g., 'gs://bucket/path/to/shards/') to the sharded Document AI JSON output.
         output_pdf_path (Path): The path to save the generated searchable PDF.
         dpi (int, optional): The resolution to use for rendering the PDF pages. Defaults to 300.
+        work_dir (Path, optional): Directory for intermediate files. Defaults to cwd.
     """
+    if work_dir is None:
+        work_dir = Path.cwd()
+    work_dir.mkdir(parents=True, exist_ok=True)
+
     # Generate hOCR filename based on input PDF name
     hocr_filename = f"{pdf_path.stem}.hocr"
-    hocr_path = Path.cwd() / hocr_filename
+    hocr_path = work_dir / hocr_filename
 
     # Create images directory based on PDF name
-    images_dir = Path.cwd() / f"{pdf_path.stem}_images"
+    images_dir = work_dir / f"{pdf_path.stem}_images"
     images_dir.mkdir(exist_ok=True)
 
     # Create hOCR directory for split files
-    hocr_dir = Path.cwd() / f"{pdf_path.stem}_hocr"
+    hocr_dir = work_dir / f"{pdf_path.stem}_hocr"
     hocr_dir.mkdir(exist_ok=True)
 
     # Create temporary directory for individual PDFs
-    temp_pdf_dir = Path.cwd() / f"{pdf_path.stem}_temp_pdfs"
+    temp_pdf_dir = work_dir / f"{pdf_path.stem}_temp_pdfs"
     temp_pdf_dir.mkdir(exist_ok=True)
 
     # Check if hOCR files already exist
@@ -201,30 +300,32 @@ def create_searchable_pdf_from_shards(
     if not existing_images:
         print(f"Converting PDF pages to images with DPI={dpi}...")
         print(f"PDF path: {pdf_path}")
-        # Convert PDF to a list of images and save them in the images directory
         convert_from_path(pdf_path, dpi=dpi, output_folder=images_dir, fmt='jpg', output_file="page")
+        existing_images = sorted(images_dir.glob("page*.jpg"))
     else:
         print(f"Found existing images in {images_dir}")
-    
+
     # Process all pages using HocrTransform
     print("Processing hOCR with HocrTransform for all pages...")
+    if progress_callback:
+        progress_callback('overlay_start', len(hocr_files))
     temp_pdf_files = []
-    
+
     for i, (hocr_file, image_file) in enumerate(zip(hocr_files, existing_images)):
+        if progress_callback:
+            progress_callback('page', i + 1, len(hocr_files))
         print(f"Processing page {i+1}/{len(hocr_files)}")
         temp_pdf_path = temp_pdf_dir / f"page_{i+1:04d}.pdf"
-        
-        # Create HocrTransform instance
+
         print(f"Hocr file: {hocr_file}")
         print(f"Image file: {image_file}")
-        hocr_transform = HocrTransform(hocr_filename=hocr_file, dpi=dpi)
-        
-        # Create the searchable PDF for this page
         print(f"Creating searchable PDF for page {i+1}...")
-        hocr_transform.to_pdf(out_filename=temp_pdf_path, image_filename=image_file)
+        _page_to_searchable_pdf(hocr_file, image_file, temp_pdf_path, dpi)
         temp_pdf_files.append(temp_pdf_path)
-    
+
     # Merge all PDFs
+    if progress_callback:
+        progress_callback('merge')
     print("Merging all PDF pages...")
     merger = PdfMerger()
     for pdf_file in temp_pdf_files:

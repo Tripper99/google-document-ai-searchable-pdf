@@ -1,5 +1,4 @@
 import os
-import io
 import time
 import argparse
 from google.cloud import documentai_v1beta3 as documentai
@@ -13,6 +12,7 @@ def batch_process_document_ocr(
     gcs_input_uri: str, # GCS URI of the input PDF (e.g., "gs://your-bucket/input-folder/")
     gcs_output_uri: str, # GCS URI for output results (e.g., "gs://your-bucket/output-folder/")
     local_file_path: str, # Path to your local PDF file
+    progress_callback=None,
 ) -> None:
     """
     Performs OCR on a local PDF file using Google Cloud Document AI's asynchronous
@@ -40,19 +40,21 @@ def batch_process_document_ocr(
     resource_name = docai_client.processor_path(project_id, location, processor_id)
 
     # --- Step 1: Upload local file to GCS for processing ---
-    # Determine bucket name and blob name from GCS input URI
     input_bucket_name = gcs_input_uri.split("gs://")[1].split("/")[0]
     input_blob_prefix = "/".join(gcs_input_uri.split("gs://")[1].split("/")[1:])
-    
-    # Ensure blob prefix ends with '/' if it's a folder, or adjust if it's a specific file
     if input_blob_prefix and not input_blob_prefix.endswith('/'):
         input_blob_prefix += '/'
 
-    # Get the file name from the local path
+    # Each file gets its own input subfolder so the batch prefix only picks up this file
     file_name = os.path.basename(local_file_path)
-    gcs_input_blob_name = f"{input_blob_prefix}{file_name}"
+    file_stem = os.path.splitext(file_name)[0]
+    doc_input_prefix = f"{input_blob_prefix}{file_stem}/"
+    gcs_input_blob_name = f"{doc_input_prefix}{file_name}"
     gcs_input_full_uri = f"gs://{input_bucket_name}/{gcs_input_blob_name}"
+    doc_gcs_input_uri = f"gs://{input_bucket_name}/{doc_input_prefix}"
 
+    if progress_callback:
+        progress_callback('upload_start')
     print(f"Uploading '{local_file_path}' to '{gcs_input_full_uri}'...")
     try:
         bucket = storage_client.bucket(input_bucket_name)
@@ -64,9 +66,9 @@ def batch_process_document_ocr(
         return
 
     # --- Step 2: Configure the batch process request ---
-    # Input configuration for the GCS file
+    # Use the document-specific input prefix so only this file is processed
     input_config = documentai.BatchDocumentsInputConfig(
-        gcs_prefix=documentai.GcsPrefix(gcs_uri_prefix=gcs_input_uri)
+        gcs_prefix=documentai.GcsPrefix(gcs_uri_prefix=doc_gcs_input_uri)
     )
 
     output_config = documentai.DocumentOutputConfig(
@@ -80,6 +82,15 @@ def batch_process_document_ocr(
         document_output_config=output_config,
     )
 
+    # Clear any stale shards from a previous run at this output prefix
+    output_bucket_name = gcs_output_uri.split("gs://")[1].split("/")[0]
+    output_prefix = "/".join(gcs_output_uri.split("gs://")[1].split("/")[1:])
+    output_bucket = storage_client.bucket(output_bucket_name)
+    existing_blobs = list(output_bucket.list_blobs(prefix=output_prefix))
+    if existing_blobs:
+        print(f"Clearing {len(existing_blobs)} stale output shard(s) from {gcs_output_uri}...")
+        output_bucket.delete_blobs(existing_blobs)
+
     print(f"\nStarting batch processing for {gcs_input_full_uri}...")
     try:
         # Start the long-running operation
@@ -89,16 +100,23 @@ def batch_process_document_ocr(
         print(f"Operation started: {operation.operation.name}")
         print("Waiting for operation to complete (this may take a while for large documents)...")
 
-        # You can use operation.result() to block until complete,
-        # or poll with a loop for progress updates.
-        # For simplicity, we'll block here. For a real app, you might poll.
-        operation.result() # This will block until the operation is done or fails.
+        if progress_callback:
+            progress_callback('ocr_start')
 
+        start_time = time.time()
+        while not operation.done():
+            elapsed = int(time.time() - start_time)
+            try:
+                meta = operation.metadata
+                state = documentai.BatchProcessMetadata.State(meta.state).name if meta else "RUNNING"
+            except Exception:
+                state = "RUNNING"
+            if progress_callback:
+                progress_callback('ocr_state', state, elapsed)
+            time.sleep(5)
+
+        operation.result()  # raises if the operation failed
         print("Batch processing complete.")
-
-        # --- Step 4: Download and process results from GCS output ---
-        output_bucket_name = gcs_output_uri.split("gs://")[1].split("/")[0]
-        output_prefix = "/".join(gcs_output_uri.split("gs://")[1].split("/")[1:])
 
     except Exception as e:
         print(f"An error occurred during batch processing: {e}")
